@@ -47,6 +47,20 @@ namespace MediaBrowser.Controller.Library
         UserItemData? GetUserData(User user, BaseItem item);
 
         /// <summary>
+        /// Gets the user data as currently stored, for a read-modify-write followed by
+        /// <see cref="SaveUserData(User, BaseItem, UserItemData, UserDataSaveReason, CancellationToken)"/>.
+        /// </summary>
+        /// <remarks>
+        /// <see cref="GetUserData(User, BaseItem)"/> reads the copy held on the item instance, which goes stale when
+        /// another instance of the same item saves (an active session keeps its now-playing instance for the whole
+        /// playback). Saving that stale copy undoes the other change, e.g. a favourite set while the song plays.
+        /// </remarks>
+        /// <param name="user">User to use.</param>
+        /// <param name="item">Item to use; its user data is reloaded from the database.</param>
+        /// <returns>User data.</returns>
+        UserItemData GetUserDataForUpdate(User user, BaseItem item);
+
+        /// <summary>
         /// Gets the user data dto.
         /// </summary>
         /// <param name="item">Item to use.</param>

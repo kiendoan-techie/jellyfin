@@ -115,7 +115,7 @@ namespace Emby.Server.Implementations.Library
             ArgumentNullException.ThrowIfNull(item);
             ArgumentNullException.ThrowIfNull(userDataDto);
 
-            var userData = GetUserData(user, item) ?? throw new InvalidOperationException("UserData should not be null.");
+            var userData = GetUserDataForUpdate(user, item);
 
             if (userDataDto.PlaybackPositionTicks.HasValue)
             {
@@ -374,6 +374,20 @@ namespace Emby.Server.Implementations.Library
             {
                 Key = item.GetUserDataKeys()[0],
             };
+        }
+
+        /// <inheritdoc />
+        public UserItemData GetUserDataForUpdate(User user, BaseItem item)
+        {
+            ArgumentNullException.ThrowIfNull(user);
+            ArgumentNullException.ThrowIfNull(item);
+
+            using (var dbContext = _repository.CreateDbContext())
+            {
+                item.UserData = dbContext.UserData.Where(e => e.ItemId == item.Id).AsNoTracking().ToArray();
+            }
+
+            return GetUserData(user, item)!;
         }
 
         /// <summary>

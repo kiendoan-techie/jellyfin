@@ -843,7 +843,7 @@ namespace Emby.Server.Implementations.Session
         /// <param name="item">The item.</param>
         private void OnPlaybackStart(User user, BaseItem item)
         {
-            var data = _userDataManager.GetUserData(user, item);
+            var data = _userDataManager.GetUserDataForUpdate(user, item);
 
             data.PlayCount++;
 
@@ -970,7 +970,7 @@ namespace Emby.Server.Implementations.Session
 
         private void OnPlaybackProgress(User user, BaseItem item, PlaybackProgressInfo info)
         {
-            var data = _userDataManager.GetUserData(user, item);
+            var data = _userDataManager.GetUserDataForUpdate(user, item);
 
             var positionTicks = info.PositionTicks;
 
@@ -1180,7 +1180,7 @@ namespace Emby.Server.Implementations.Session
                 return false;
             }
 
-            var data = _userDataManager.GetUserData(user, item);
+            var data = _userDataManager.GetUserDataForUpdate(user, item);
             bool playedToCompletion;
             if (positionTicks.HasValue)
             {

@@ -248,6 +248,42 @@ public sealed class UserDataManagerTests : IDisposable
     }
 
     [Fact]
+    public void GetUserDataForUpdate_FavouriteSavedThroughAnotherInstance_IsNotUndoneByPlaybackSave()
+    {
+        // The session keeps its now-playing instance for the whole playback; a favourite request loads its own.
+        var playing = CreateAudioBook();
+        var requested = CreateAudioBook();
+        requested.Id = playing.Id;
+
+        using (var ctx = CreateDbContext())
+        {
+            ctx.Users.Add(_user);
+            ctx.BaseItems.Add(new BaseItemEntity { Id = playing.Id, Type = typeof(AudioBook).FullName! });
+            ctx.SaveChanges();
+        }
+
+        // playback start loads the playing instance's user data
+        var started = _userDataManager.GetUserDataForUpdate(_user, playing);
+        _userDataManager.SaveUserData(_user, playing, started, UserDataSaveReason.PlaybackStart, CancellationToken.None);
+
+        var liked = _userDataManager.GetUserDataForUpdate(_user, requested);
+        liked.IsFavorite = true;
+        _userDataManager.SaveUserData(_user, requested, liked, UserDataSaveReason.UpdateUserRating, CancellationToken.None);
+
+        // a progress report through the playing instance
+        var progress = _userDataManager.GetUserDataForUpdate(_user, playing);
+        progress.PlaybackPositionTicks = 100;
+        _userDataManager.SaveUserData(_user, playing, progress, UserDataSaveReason.PlaybackProgress, CancellationToken.None);
+
+        using (var ctx = CreateDbContext())
+        {
+            var rows = ctx.UserData.Where(e => e.ItemId.Equals(playing.Id)).ToList();
+            Assert.NotEmpty(rows);
+            Assert.All(rows, row => Assert.True(row.IsFavorite));
+        }
+    }
+
+    [Fact]
     public void GetUserData_NullUser_ThrowsArgumentNullException()
     {
         var item = CreateAudioBook();

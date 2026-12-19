@@ -73,7 +73,7 @@ public sealed class RewatchPlayStateTests : IDisposable
     {
         var userDataManager = new Mock<IUserDataManager>();
         userDataManager
-            .Setup(m => m.GetUserData(It.IsAny<User>(), It.IsAny<BaseItem>()))
+            .Setup(m => m.GetUserDataForUpdate(It.IsAny<User>(), It.IsAny<BaseItem>()))
             .Returns(data);
         userDataManager
             .Setup(m => m.UpdatePlayState(It.IsAny<BaseItem>(), It.IsAny<UserItemData>(), It.IsAny<long?>()))

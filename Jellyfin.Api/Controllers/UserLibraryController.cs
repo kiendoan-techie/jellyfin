@@ -687,7 +687,7 @@ public class UserLibraryController : BaseJellyfinApiController
     private UserItemDataDto MarkFavorite(User user, BaseItem item, bool isFavorite)
     {
         // Get the user data for this item
-        var data = _userDataRepository.GetUserData(user, item);
+        var data = _userDataRepository.GetUserDataForUpdate(user, item);
 
         if (data is not null)
         {
@@ -709,7 +709,7 @@ public class UserLibraryController : BaseJellyfinApiController
     private UserItemDataDto? UpdateUserItemRatingInternal(User user, BaseItem item, bool? likes)
     {
         // Get the user data for this item
-        var data = _userDataRepository.GetUserData(user, item);
+        var data = _userDataRepository.GetUserDataForUpdate(user, item);
 
         if (data is not null)
         {
