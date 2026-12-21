@@ -444,9 +444,12 @@ namespace Emby.Server.Implementations.IO
                         return;
                     }
 
-                    // They are siblings. Rebase the refresher to the parent folder.
+                    // They are siblings. Rebase the refresher to the parent folder, unless that is a library's own
+                    // folder: siblings there are separate shows or movies, and rebasing would refresh the whole library
+                    // instead of the two of them (which can then also refresh side by side).
                     if (parentPath is not null
-                        && Path.GetDirectoryName(refresher.Path.AsSpan()).Equals(parentPath, StringComparison.Ordinal))
+                        && Path.GetDirectoryName(refresher.Path.AsSpan()).Equals(parentPath, StringComparison.Ordinal)
+                        && !IsLibraryLocation(parentPath))
                     {
                         refresher.ResetPath(parentPath, path);
                         return;
@@ -457,6 +460,16 @@ namespace Emby.Server.Implementations.IO
                 newRefresher.Completed += OnNewRefresherCompleted;
                 _activeRefreshers.Add(newRefresher);
             }
+        }
+
+        private bool IsLibraryLocation(string path)
+        {
+            return _libraryManager
+                .RootFolder
+                .Children
+                .OfType<Folder>()
+                .SelectMany(f => f.PhysicalLocations)
+                .Any(location => _fileSystem.AreEqual(location, path));
         }
 
         private void OnNewRefresherCompleted(object? sender, EventArgs e)

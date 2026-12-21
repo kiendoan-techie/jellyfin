@@ -65,6 +65,8 @@ namespace MediaBrowser.Providers.Manager
         private readonly ConcurrentDictionary<Guid, double> _activeRefreshes = new();
         private readonly CancellationTokenSource _disposeCancellationTokenSource = new();
         private readonly PriorityQueue<(Guid ItemId, MetadataRefreshOptions RefreshOptions), RefreshPriority> _refreshQueue = new();
+        private readonly List<RefreshRunning> _runningRefreshes = [];
+        private readonly List<((Guid ItemId, MetadataRefreshOptions RefreshOptions) Item, RefreshPriority Priority)> _blockedRefreshes = [];
         private readonly IMemoryCache _memoryCache;
         private readonly IMediaSegmentManager _mediaSegmentManager;
         private readonly ISimilarItemsManager _similarItemsManager;
@@ -88,7 +90,7 @@ namespace MediaBrowser.Providers.Manager
         private IMetadataSaver[] _savers = [];
         private IExternalId[] _externalIds = [];
         private IExternalUrlProvider[] _externalUrlProviders = [];
-        private bool _isProcessingRefreshQueue;
+        private int _refreshWorkers;
         private bool _disposed;
 
         /// <summary>
@@ -1059,7 +1061,9 @@ namespace MediaBrowser.Providers.Manager
         {
             lock (_refreshQueueLock)
             {
-                return _refreshQueue.UnorderedItems.Select(x => x.Element.ItemId).ToHashSet();
+                return _refreshQueue.UnorderedItems.Select(x => x.Element.ItemId)
+                    .Concat(_blockedRefreshes.Select(x => x.Item.ItemId))
+                    .ToHashSet();
             }
         }
 
@@ -1145,54 +1149,95 @@ namespace MediaBrowser.Providers.Manager
                 return;
             }
 
-            // PriorityQueue is not thread safe and the processor dequeues concurrently, so every
+            // PriorityQueue is not thread safe and the workers dequeue concurrently, so every
             // touch of the queue takes the lock.
+            bool startWorker;
             lock (_refreshQueueLock)
             {
                 _refreshQueue.Enqueue((itemId, options), priority);
-
-                if (_isProcessingRefreshQueue)
-                {
-                    return;
-                }
-
-                _isProcessingRefreshQueue = true;
+                startWorker = TryReserveRefreshWorker();
             }
 
-            Task.Run(StartProcessingRefreshQueue);
+            if (startWorker)
+            {
+                Task.Run(ProcessRefreshQueue);
+            }
         }
 
-        private async Task StartProcessingRefreshQueue()
+        /// <summary>
+        /// Gets how many queued refreshes may run at once (<see cref="ServerConfiguration.LibraryMetadataRefreshConcurrency"/>,
+        /// read on every use; 0 or less keeps the old one-at-a-time queue).
+        /// </summary>
+        private int RefreshWorkerLimit => Math.Max(1, _configurationManager.Configuration.LibraryMetadataRefreshConcurrency);
+
+        /// <summary>
+        /// Counts in a new worker when the queue holds more items than the running workers can take and the limit allows it.
+        /// Call with <see cref="_refreshQueueLock"/> held.
+        /// </summary>
+        private bool TryReserveRefreshWorker()
         {
-            var libraryManager = _libraryManager;
-
-            if (_disposed)
+            var idle = _refreshWorkers - _runningRefreshes.Count;
+            if (_refreshWorkers >= RefreshWorkerLimit || _refreshQueue.Count <= idle)
             {
-                lock (_refreshQueueLock)
-                {
-                    _isProcessingRefreshQueue = false;
-                }
-
-                return;
+                return false;
             }
 
-            var cancellationToken = _disposeCancellationTokenSource.Token;
+            if (_refreshWorkers == 0)
+            {
+                _libraryManager.ClearIgnoreRuleCache();
+            }
 
-            libraryManager.ClearIgnoreRuleCache();
+            _refreshWorkers++;
+            return true;
+        }
+
+        /// <summary>
+        /// One refresh worker. Several run side by side (up to <see cref="RefreshWorkerLimit"/>), but never two refreshes
+        /// that may touch the same items (see <see cref="RefreshScope"/>): such an item waits, set aside, until the refresh
+        /// in its way ends, then goes back into the queue.
+        /// </summary>
+        private async Task ProcessRefreshQueue()
+        {
+            var cancellationToken = _disposed ? new CancellationToken(true) : _disposeCancellationTokenSource.Token;
+            var libraryManager = _libraryManager;
+            RefreshRunning? current = null;
 
             while (true)
             {
                 (Guid ItemId, MetadataRefreshOptions RefreshOptions) refreshItem;
+                RefreshPriority priority;
 
                 // Dequeueing and standing down happen under one lock, otherwise a refresh queued
-                // just after the queue ran dry would see a processor that has already stopped.
+                // just after the queue ran dry would see a worker that has already stopped.
                 lock (_refreshQueueLock)
                 {
+                    if (current is not null)
+                    {
+                        _runningRefreshes.Remove(current);
+                        current = null;
+
+                        // Whatever waited on the refresh that just ended may be free now.
+                        foreach (var (blocked, blockedPriority) in _blockedRefreshes)
+                        {
+                            _refreshQueue.Enqueue(blocked, blockedPriority);
+                        }
+
+                        _blockedRefreshes.Clear();
+                    }
+
                     if (_disposed
                         || cancellationToken.IsCancellationRequested
-                        || !_refreshQueue.TryDequeue(out refreshItem, out _))
+                        || _refreshWorkers > RefreshWorkerLimit
+                        || !_refreshQueue.TryDequeue(out refreshItem, out priority))
                     {
-                        _isProcessingRefreshQueue = false;
+                        // A worker over a lowered limit leaves too; the others carry on with the queue. Items set aside
+                        // wait on a running refresh, whose worker puts them back when it ends.
+                        _refreshWorkers--;
+                        if (_refreshWorkers == 0 && !_disposed)
+                        {
+                            libraryManager.ClearIgnoreRuleCache();
+                        }
+
                         break;
                     }
                 }
@@ -1205,6 +1250,32 @@ namespace MediaBrowser.Providers.Manager
                         continue;
                     }
 
+                    var scope = RefreshScope.Of(item);
+                    int running;
+                    lock (_refreshQueueLock)
+                    {
+                        if (_runningRefreshes.Any(running => running.ItemId.Equals(item.Id) || RefreshScope.Overlaps(running.Scope, scope)))
+                        {
+                            _blockedRefreshes.Add((refreshItem, priority));
+                            continue;
+                        }
+
+                        current = new RefreshRunning(item.Id, scope);
+                        _runningRefreshes.Add(current);
+                        running = _runningRefreshes.Count;
+
+                        // More is queued than this worker can take: let another worker help.
+                        if (TryReserveRefreshWorker())
+                        {
+                            Task.Run(ProcessRefreshQueue);
+                        }
+                    }
+
+                    if (running > 1)
+                    {
+                        _logger.LogInformation("Refreshing {Name} ({Path}) alongside {Others} other refreshes", item.Name, item.Path, running - 1);
+                    }
+
                     var task = item is MusicArtist artist
                         ? RefreshArtist(artist, refreshItem.RefreshOptions, cancellationToken)
                         : RefreshItem(item, refreshItem.RefreshOptions, cancellationToken);
@@ -1213,7 +1284,7 @@ namespace MediaBrowser.Providers.Manager
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
-                    // Shutting down: the next pass sees the token and stands the processor down.
+                    // Shutting down: the next pass sees the token and stands the worker down.
                     continue;
                 }
                 catch (Exception ex)
@@ -1222,11 +1293,6 @@ namespace MediaBrowser.Providers.Manager
                     // timeout, which must not stop the queue draining.
                     _logger.LogError(ex, "Error refreshing item");
                 }
-            }
-
-            if (!_disposed)
-            {
-                libraryManager.ClearIgnoreRuleCache();
             }
         }
 
@@ -1354,6 +1420,13 @@ namespace MediaBrowser.Providers.Manager
             _metadataProviderCache.Clear();
             _logger.LogDebug("Cleared entire metadata provider cache");
         }
+
+        /// <summary>
+        /// A refresh a worker is running, and the part of the library it may change (see <see cref="RefreshScope"/>).
+        /// </summary>
+        /// <param name="ItemId">The item being refreshed.</param>
+        /// <param name="Scope">The path the refresh stays within, or <c>null</c> when it runs alone.</param>
+        private sealed record RefreshRunning(Guid ItemId, string? Scope);
 
         /// <summary>
         /// Cache key for metadata provider lookups.
